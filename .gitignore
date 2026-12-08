@@ -15,6 +15,9 @@ k5_eeprom.raw
 /build
 __pycache__/
 
+/xradio-eeprom.bin
+/sim/xradio-eeprom.bin
+
 .DS_Store
 AGENTS.md
 

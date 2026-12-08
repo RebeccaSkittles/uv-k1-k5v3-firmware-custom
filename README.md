@@ -576,6 +576,24 @@ remains an explicit Git operation.
 - The first run may take a few minutes while Docker builds the base image.
 - Each build runs inside Docker, so your host environment remains clean.
 
+## XRadio macOS UI simulator
+
+This fork also carries a host-side UI simulator in `sim/`. It compiles the real
+resident application sources (menus, fonts, screens, key handling, beep
+scheduling) natively on macOS and runs them against stub hardware, so UI changes
+can be tested in a window instead of flashing the radio:
+
+```sh
+cmake -S sim -B build/sim -G Ninja
+cmake --build build/sim
+./build/sim/xradio-sim
+```
+
+It renders the 128x64 LCD, maps the Mac keyboard to the radio keys, plays the
+firmware's menu beeps through the Mac's audio output, and persists the
+simulated EEPROM in `xradio-eeprom.bin`. See [`sim/README.md`](sim/README.md)
+for the key map, scripted screenshots and implementation notes.
+
 ## Flashing the Firmware with UV Studio
 
 You can flash the UV-K5 V3 and UV-K1 directly from your web browser using the Web Serial-based [UV Studio](https://armel.github.io/uvstudio/).
