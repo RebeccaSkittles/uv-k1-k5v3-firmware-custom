@@ -19,6 +19,7 @@ separate symbols (see sim/vm/README.md).
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import struct
@@ -28,6 +29,8 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 from elftools.elf.elffile import ELFFile
+import peripherals
+import sys
 from unicorn import (
     Uc,
     UC_ARCH_ARM,
@@ -145,12 +148,16 @@ class RadioVM:
                  screenshot_at_ms: int = 0, exit_after_ms: int = 0,
                  keys: Optional[list[ScriptKey]] = None,
                  assets_path: Optional[str] = None,
-                 assets_addr: int = 0x001CA000):
+                 assets_addr: int = 0x001CA000,
+                 force_hw: bool = False):
         self.bin_path = bin_path
         self.elf_path = elf_path
         self.eeprom_path = eeprom_path
         self.assets_path = assets_path
         self.assets_addr = assets_addr
+        self.force_hw = force_hw
+        self.hw_mode = False
+        self.bus: Optional[peripherals.HardwareBus] = None
         self.headless = headless
         self.no_audio = no_audio
         self.screenshot_path = screenshot
@@ -182,6 +189,7 @@ class RadioVM:
         self.debug_delays = False
         self.debug_assets = False
         self.debug_state = False
+        self.debug_bus = False
         self._asset_reported = False
         self._last_state_report = 0.0
         self.app_updates = 0
@@ -282,11 +290,26 @@ class RadioVM:
         else:
             self.load_elf_symbols(self.elf_path)
 
-        for required in ("gStatusLine", "gFrameBuffer", "SysTick_Handler"):
+        for required in ("SysTick_Handler",):
             if required not in self.symbols:
                 raise VMError(
                     f"required symbol '{required}' missing from {self.elf_path}; "
                     "build with -DENABLE_LTO=OFF")
+
+        # LTO builds inline the small board/LCD init functions, so the VM
+        # switches to the peripheral model. Non-LTO builds keep the faster
+        # function-level interception path.
+        self.hw_mode = (self.force_hw or
+                        "BOARD_Init" not in self.symbols or
+                        "ST7565_Init" not in self.symbols)
+        if self.hw_mode:
+            print("[vm] mode: hardware peripheral fallback (LTO-style image)")
+        else:
+            for required in ("gStatusLine", "gFrameBuffer"):
+                if required not in self.symbols:
+                    raise VMError(
+                        f"required symbol '{required}' missing from {self.elf_path}; "
+                        "build with -DENABLE_LTO=OFF")
 
         self.symbol_list = sorted(
             ((addr, name) for name, addr in self.symbols.items()
@@ -363,8 +386,15 @@ class RadioVM:
 
         uc.mem_map(FLASH_BASE, FLASH_SIZE, UC_PROT_ALL)
         uc.mem_map(RAM_BASE, RAM_SIZE, UC_PROT_ALL)
-        uc.mem_map(IOPORT_BASE, IOPORT_SIZE, UC_PROT_ALL)
-        uc.mem_map(PERIPH_BASE, PERIPH_SIZE, UC_PROT_ALL)
+        if self.hw_mode:
+            self.bus = peripherals.HardwareBus()
+            uc.mmio_map(IOPORT_BASE, IOPORT_SIZE,
+                        self.bus.read_ioport, None, self.bus.write_ioport, None)
+            uc.mmio_map(PERIPH_BASE, PERIPH_SIZE,
+                        self.bus.read_periph, None, self.bus.write_periph, None)
+        else:
+            uc.mem_map(IOPORT_BASE, IOPORT_SIZE, UC_PROT_ALL)
+            uc.mem_map(PERIPH_BASE, PERIPH_SIZE, UC_PROT_ALL)
         uc.mem_map(PPB_BASE, PPB_SIZE, UC_PROT_ALL)
         uc.mem_map(RETURN_MAGIC, RETURN_SIZE, UC_PROT_ALL)
 
@@ -384,6 +414,9 @@ class RadioVM:
 
     def _set_ptt(self, pressed: bool) -> None:
         self.ptt = pressed
+        if self.hw_mode and self.bus is not None:
+            self.bus.ptt = pressed
+            return
         addr = IOPORT_BASE + 0x400 + 0x10  # GPIOB->IDR
         try:
             val = struct.unpack("<I", self.uc.mem_read(addr, 4))[0]
@@ -478,35 +511,37 @@ class RadioVM:
         # Pure convenience: functions that only touch memory are allowed to run.
         # We only replace the ones that reach real hardware.
 
-        self.register("SYSTICK_Init", self._ignore)
+        if not self.hw_mode:
+            self.register("SYSTICK_Init", self._ignore)
         self.register("SYSTICK_DelayUs", self.hook_systick_delay_us)
         self.register("SYSTEM_DelayMs", self.hook_system_delay_ms)
         self.register("SYSTEM_ConfigureClocks", self._ignore)
 
-        self.register("BOARD_Init", self._ignore)
-        self.register("BOARD_FLASH_Init", self._ignore)
-        self.register("BOARD_GPIO_Init", self._ignore)
-        self.register("BOARD_ADC_Init", self._ignore)
-        self.register("BOARD_ADC_GetBatteryInfo", self.hook_battery_adc)
+        if not self.hw_mode:
+            self.register("BOARD_Init", self._ignore)
+            self.register("BOARD_FLASH_Init", self._ignore)
+            self.register("BOARD_GPIO_Init", self._ignore)
+            self.register("BOARD_ADC_Init", self._ignore)
+            self.register("BOARD_ADC_GetBatteryInfo", self.hook_battery_adc)
 
         self.register("KEYBOARD_Poll", self.hook_keyboard_poll)
         self.register("KEYBOARD_GetKey", self.hook_keyboard_get_key)
 
-        for name in (
-            "ST7565_Init", "ST7565_HardwareReset", "ST7565_FixInterfGlitch",
-            "ST7565_SelectColumnAndLine", "ST7565_WriteByte",
-            "ST7565_BlitFullScreen", "ST7565_BlitLine", "ST7565_BlitStatusLine",
-            "ST7565_ContrastAndInv",
-        ):
-            self.register(name, self._ignore)
-        self.register("ST7565_DrawLine", self.hook_lcd_draw_line)
-        self.register("ST7565_FillScreen", self.hook_lcd_fill)
+        if not self.hw_mode:
+            for name in (
+                "ST7565_Init", "ST7565_HardwareReset", "ST7565_FixInterfGlitch",
+                "ST7565_SelectColumnAndLine", "ST7565_WriteByte",
+                "ST7565_BlitFullScreen", "ST7565_BlitLine", "ST7565_BlitStatusLine",
+                "ST7565_ContrastAndInv",
+            ):
+                self.register(name, self._ignore)
+            self.register("ST7565_DrawLine", self.hook_lcd_draw_line)
+            self.register("ST7565_FillScreen", self.hook_lcd_fill)
 
-        for name in (
-            "BACKLIGHT_InitHardware", "BACKLIGHT_UpdateTickless",
-            "BACKLIGHT_Update",
-        ):
-            self.register(name, self._ignore)
+        if not self.hw_mode:
+            self.register("BACKLIGHT_InitHardware", self._ignore)
+        self.register("BACKLIGHT_UpdateTickless", self._ignore)
+        self.register("BACKLIGHT_Update", self._ignore)
         self.register("BACKLIGHT_TurnOn", self.hook_backlight_on)
         self.register("BACKLIGHT_TurnOff", self.hook_backlight_off)
         self.register("BACKLIGHT_IsOn", self.hook_backlight_is_on)
@@ -524,14 +559,20 @@ class RadioVM:
         # Multiboot state: the VM presents a normally flashed slot-0 image.
         # Resolving the real external-flash marker would halt on a blank image.
         for name in ("MB_BootResolveState", "MB_BankBase", "MB_GetRunningSlot",
-                     "MB_GetActiveBank", "MB_AssetValidate"):
+                     "MB_GetActiveBank"):
             self.register(name, self._generic_stub)
+        if self.hw_mode:
+            self.register("MB_ReadActiveState", self.hook_mb_read_valid_state)
+            self.register("MB_InternalMatchesState", self._generic_true)
+            self.register("MB_AssetValidate", self._generic_stub)
+        else:
+            self.register("MB_AssetValidate", self._generic_stub)
 
         # External flash: our own 2 MiB image.
-        for name in (
-            "PY25Q16_Init", "PY25Q16_InvalidateCache", "PY25Q16_SetBankBase",
-        ):
-            self.register(name, self._ignore)
+        if not self.hw_mode:
+            self.register("PY25Q16_Init", self._ignore)
+        self.register("PY25Q16_InvalidateCache", self._ignore)
+        self.register("PY25Q16_SetBankBase", self._ignore)
         self.register("PY25Q16_ReadBuffer", self.hook_flash_read)
         self.register("PY25Q16_ReadBufferSafe", self.hook_flash_read)
         self.register("PY25Q16_ReadBufferPhysical", self.hook_flash_read)
@@ -539,6 +580,8 @@ class RadioVM:
         self.register("PY25Q16_WriteBufferPhysical", self.hook_flash_write)
         self.register("PY25Q16_SectorErase", self.hook_flash_erase)
         self.register("PY25Q16_SectorErasePhysical", self.hook_flash_erase)
+        self.register("FW_ASSETS_Read", self.hook_assets_read)
+        self.register("FW_ASSETS_ReadStr", self.hook_assets_read_str)
 
         # Radio chip stubs. Specific handlers first, then everything else with
         # a zero/no-op implementation.
@@ -566,7 +609,7 @@ class RadioVM:
                 self.register(name, self._generic_stub)
             elif name.startswith(("UART_", "VCP_", "USB_", "usbd_", "USBD_", "CDC_", "HAL_PCD_")):
                 self.register(name, self._generic_false)
-            elif name.startswith(("I2C_", "SPI_", "FLASH_")):
+            elif name.startswith(("I2C_", "FLASH_")):
                 self.register(name, self._generic_stub)
 
     def _registered_names(self) -> set[str]:
@@ -741,6 +784,49 @@ class RadioVM:
             n = min(FLASH_SECTOR, FLASH_BYTES - addr)
             self.eeprom[addr:addr + n] = b"\xFF" * n
             self.eeprom_dirty = True
+        self.finish()
+
+    def hook_mb_read_valid_state(self, uc, address, size, user):
+        ptr = self.argument(0)
+        if ptr:
+            # firmware_slot=0, slot_inv=0xFF, config_bank=0, bank_inv=0xFF,
+            # then a 32-bit CRC that MB_BootResolveState does not re-check on
+            # this already-validated path.
+            self.write_mem(ptr, struct.pack("<BBBBI", 0, 0xFF, 0, 0xFF, 0))
+        self.finish(0)  # MB_MARK_VALID
+
+    def hook_assets_read(self, uc, address, size, user):
+        src = self.argument(0)
+        dst = self.argument(1)
+        length = self.argument(2)
+        if length > 0x10000:
+            length = 0x10000
+        offset = (src - 0x90000000) & 0xFFFFFFFF
+        addr = self.assets_addr + 32 + offset
+        data = bytearray(b"\x00" * length)
+        if addr < FLASH_BYTES:
+            n = min(length, FLASH_BYTES - addr)
+            data[:n] = self.eeprom[addr:addr + n]
+        self.write_mem(dst, bytes(data))
+        self.finish()
+
+    def hook_assets_read_str(self, uc, address, size, user):
+        dst = self.argument(0)
+        src = self.argument(1)
+        length = self.argument(2)
+        if length == 0:
+            self.finish()
+            return
+        if length > 0x10000:
+            length = 0x10000
+        offset = (src - 0x90000000) & 0xFFFFFFFF
+        addr = self.assets_addr + 32 + offset
+        data = bytearray(b"\x00" * length)
+        if addr < FLASH_BYTES:
+            n = min(length, FLASH_BYTES - addr)
+            data[:n] = self.eeprom[addr:addr + n]
+        data[length - 1] = 0
+        self.write_mem(dst, bytes(data))
         self.finish()
 
     # BK4819 register file and tones
@@ -963,6 +1049,10 @@ class RadioVM:
         if self.script_key != KEY_INVALID:
             self.key = self.script_key
 
+        if self.bus is not None:
+            self.bus.key = self.key
+            self.bus.ptt = self.ptt
+
     # ------------------------------------------------------------------
     # Rendering
     # ------------------------------------------------------------------
@@ -996,15 +1086,25 @@ class RadioVM:
         frame = self.read_mem(self.symbols["gFrameBuffer"], 7 * LCD_W)
         return status, frame
 
+    def _lcd_pages(self) -> list[bytes]:
+        if self.hw_mode and self.bus is not None:
+            return self.bus.lcd_pages
+        status = self.read_mem(self.symbols["gStatusLine"], LCD_W)
+        frame = self.read_mem(self.symbols["gFrameBuffer"], 7 * LCD_W)
+        return [status] + [frame[i * LCD_W:(i + 1) * LCD_W] for i in range(7)]
+
     def render(self) -> None:
         if self.screen is None:
             return
 
-        status, frame = self._read_lcd()
+        pages = self._lcd_pages()
         invert = self.host_invert
-        sym = self.symbols.get("gSetting_set_inv")
-        if sym is not None:
-            invert = invert or (self.read_u8(sym) != 0)
+        if self.hw_mode and self.bus is not None:
+            invert = invert or self.bus.lcd_invert
+        else:
+            sym = self.symbols.get("gSetting_set_inv")
+            if sym is not None:
+                invert = invert or (self.read_u8(sym) != 0)
 
         bright = self.backlight_index / 10.0 if self.backlight_on else 0.30
         bright = max(0.30, bright)
@@ -1016,7 +1116,7 @@ class RadioVM:
         for y in range(LCD_H):
             page = y >> 3
             mask = 1 << (y & 7)
-            row = status if page == 0 else frame[(page - 1) * LCD_W:page * LCD_W]
+            row = pages[page]
             for x in range(LCD_W):
                 on = (row[x] & mask) != 0
                 if invert:
@@ -1045,9 +1145,12 @@ class RadioVM:
         pygame.display.flip()
 
     def save_screenshot(self, path: str) -> None:
-        status, frame = self._read_lcd()
-        sym = self.symbols.get("gSetting_set_inv")
-        invert = self.host_invert or (self.read_u8(sym) != 0 if sym is not None else False)
+        pages = self._lcd_pages()
+        if self.hw_mode and self.bus is not None:
+            invert = self.host_invert or self.bus.lcd_invert
+        else:
+            sym = self.symbols.get("gSetting_set_inv")
+            invert = self.host_invert or (self.read_u8(sym) != 0 if sym is not None else False)
 
         lit = (198, 255, 208)
         off = (10, 18, 14)
@@ -1056,7 +1159,7 @@ class RadioVM:
         for y in range(LCD_H):
             page = y >> 3
             mask = 1 << (y & 7)
-            row = status if page == 0 else frame[(page - 1) * LCD_W:page * LCD_W]
+            row = pages[page]
             for x in range(LCD_W):
                 on = (row[x] & mask) != 0
                 if invert:
@@ -1074,6 +1177,8 @@ class RadioVM:
 
     def run(self) -> None:
         self.build_cpu()
+        if self.bus is not None:
+            self.bus.debug = self.debug_bus
         self.setup_intercepts()
         self.setup_gui()
         self.start_ms = time.monotonic()
@@ -1114,7 +1219,8 @@ class RadioVM:
                 upd = self.read_u8(self.symbols.get("gUpdateDisplay", 0)) if "gUpdateDisplay" in self.symbols else -1
                 print(f"[vm] state t={elapsed_ms/1000:.1f}s screen={screen} func={func} update={upd} key={self.key} "
                       f"app={self.app_updates} ck={self.checkkeys_calls} "
-                      f"reduced={self.read_u8(self.symbols['gReducedService']) if 'gReducedService' in self.symbols else -1}",
+                      f"reduced={self.read_u8(self.symbols['gReducedService']) if 'gReducedService' in self.symbols else -1} "
+                      f"pc={self.symbol_for(self.uc.reg_read(UC_ARM_REG_PC))}",
                       file=sys.stderr)
             if self.screenshot_path and not shot_taken and elapsed_ms >= self.screenshot_at_ms:
                 self.save_screenshot(self.screenshot_path)
@@ -1194,15 +1300,64 @@ def find_elf(bin_path: str, explicit: Optional[str]) -> Optional[str]:
         return explicit
     stem, _ = os.path.splitext(bin_path)
     directory = os.path.dirname(bin_path)
-    for candidate in (
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    candidates = [
         stem + ".elf",
         os.path.join(directory, "firmware.elf"),
         stem + ".map",
         os.path.join(directory, "firmware.map"),
-    ):
+        os.path.join(root, "firmwares", os.path.basename(stem) + ".elf"),
+        os.path.join(root, "firmwares", os.path.basename(stem) + ".map"),
+        os.path.join(root, "archive", os.path.basename(stem) + ".elf"),
+        os.path.join(root, "archive", os.path.basename(stem) + ".map"),
+    ]
+    for candidate in candidates:
         if os.path.exists(candidate):
             return candidate
     return None
+
+
+def _repo_root() -> str:
+    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def pick_firmware() -> Optional[str]:
+    """Ask for the firmware image each time the VM starts."""
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = _repo_root()
+    initial = os.path.join(root, "firmwares")
+    if not os.path.isdir(initial):
+        initial = os.path.join(root, "archive")
+    if not os.path.isdir(initial):
+        initial = os.getcwd()
+
+    config_path = os.path.expanduser("~/.xradio-vm.json")
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            last_dir = json.load(f).get("last_dir")
+        if last_dir and os.path.isdir(last_dir):
+            initial = last_dir
+    except (OSError, ValueError):
+        pass
+
+    window = tk.Tk()
+    window.withdraw()
+    path = filedialog.askopenfilename(
+        parent=window,
+        title="XRadio VM - choose a firmware image",
+        initialdir=initial,
+        filetypes=[("Firmware image", "*.bin"), ("All files", "*.*")],
+    )
+    window.destroy()
+    if path:
+        try:
+            with open(config_path, "w", encoding="utf-8") as f:
+                json.dump({"last_dir": os.path.dirname(path)}, f)
+        except OSError:
+            pass
+    return path or None
 
 
 def parse_keys(value: str) -> list[ScriptKey]:
@@ -1229,7 +1384,8 @@ def parse_keys(value: str) -> list[ScriptKey]:
 
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Run a real UV-K5(8) V3 firmware.bin on macOS")
-    ap.add_argument("firmware", help="firmware.bin (raw application image)")
+    ap.add_argument("firmware", nargs="?",
+                    help="firmware.bin (raw application image); omit to open the picker")
     ap.add_argument("--elf", help="ELF or linker .map with symbols (default: next to the bin)")
     ap.add_argument("--assets", default=None,
                     help="firmware asset pack (.assets.bin) for Fusion builds")
@@ -1251,16 +1407,29 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--debug-delays", action="store_true", help="log delay calls")
     ap.add_argument("--debug-assets", action="store_true", help="log asset validation")
     ap.add_argument("--debug-state", action="store_true", help="log screen/function state")
+    ap.add_argument("--debug-bus", action="store_true", help="log SPI1 LCD traffic")
+    ap.add_argument("--hw", action="store_true",
+                    help="force the peripheral hardware fallback (automatic for LTO images)")
     args = ap.parse_args(argv)
 
-    elf = find_elf(args.firmware, args.elf)
+    firmware = args.firmware
+    if not firmware:
+        firmware = pick_firmware()
+        if not firmware:
+            print("No firmware selected.")
+            return 0
+
+    elf = find_elf(firmware, args.elf)
     if elf is None:
-        print("error: no ELF with symbols found next to the firmware; use --elf",
+        print("error: no matching ELF/map with symbols found for this image.", file=sys.stderr)
+        print("       Supported archive images ship a companion .elf in firmwares/.",
+              file=sys.stderr)
+        print("       Use --elf path/to/firmware.elf if you built the firmware yourself.",
               file=sys.stderr)
         return 2
 
     vm = RadioVM(
-        bin_path=args.firmware,
+        bin_path=firmware,
         elf_path=elf,
         eeprom_path=args.eeprom,
         headless=args.headless,
@@ -1271,12 +1440,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         keys=parse_keys(args.keys),
         assets_path=args.assets,
         assets_addr=int(args.assets_addr, 0),
+        force_hw=args.hw,
     )
     vm.debug_keys = args.debug_keys
     vm.debug_audio = args.debug_audio
     vm.debug_delays = args.debug_delays
     vm.debug_assets = args.debug_assets
     vm.debug_state = args.debug_state
+    vm.debug_bus = args.debug_bus
     try:
         vm.load()
         vm.run()

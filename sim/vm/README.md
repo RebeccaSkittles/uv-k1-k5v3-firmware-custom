@@ -43,16 +43,31 @@ cmake --preset FusionVM  && cmake --build --preset FusionVM -j
 ## Run
 
 ```sh
-./sim/vm/run.sh build/VM/f4hwn.custom.bin
-./sim/vm/run.sh build/FusionVM/f4hwn.fusion.bin
+./sim/vm/run.sh
 ```
 
-The VM auto-finds the matching `.elf` next to the bin for symbols. If your bin
-has a different name:
+With no argument the VM opens a file picker every time it starts, defaulting to
+`firmwares/` (all 54 images pulled from the upstream `archive/`). Choose any
+image; the VM auto-finds a companion `.elf`/`.map` with the matching name.
+
+You can still pass a firmware directly for scripts:
 
 ```sh
+./sim/vm/run.sh firmwares/f4hwn.fusion.v7.0.0.bin
+./sim/vm/run.sh build/VM/f4hwn.custom.bin
 ./sim/vm/run.sh firmware.bin --elf firmware.elf
 ```
+
+Symbol files currently supplied in `firmwares/`:
+
+- `f4hwn.fusion.v7.0.0.elf` (LTO build; runs in hardware-peripheral fallback)
+- `f4hwn.fusion.v6.3.0.elf`
+- `f4hwn.fusion.v5.0.1.beta.elf`
+
+Other archive Fusion images can be paired by building the matching tag with
+the standard `Fusion` preset and copying its `.elf` into `firmwares/` with the
+same stem. Stock Quansheng images are copied in `firmwares/` but have no source
+symbols; they still need the no-symbol hardware path.
 
 Fusion category menu, running the real `f4hwn.fusion.bin`:
 
@@ -115,21 +130,21 @@ DFU bootloader are not modelled.
 
 ## Notes and current limits
 
-- The VM needs the ELF (or the linker `.map`) for driver function addresses. A
-  bare `.bin` without its matching ELF/map cannot be symbolically intercepted
-  yet; the build puts both next to each other automatically.
-- Build with `-DENABLE_LTO=OFF` (the `VM` and `FusionVM` presets do this). With
-  LTO, some small driver functions may be inlined and the corresponding
-  hardware access would not be intercepted.
+- The picker accepts a `.bin`; a matching `.elf` or `.map` with the same stem
+  is required for the symbol path. For LTO release images the VM automatically
+  uses the peripheral hardware fallback.
+- Build your own image with `-DENABLE_LTO=OFF` (the `VM` and `FusionVM`
+  presets do this) for the fastest, most closely intercepted path.
 - Fusion asset packs are supported: a release `f4hwn.fusion.bin` is split into
   the application image and the `FWA1` asset pack automatically. The pack is
   loaded at `0x1CA000` (slot 0). Use `--assets path --assets-addr 0x...` for a
   different layout.
-- Fusion multiboot is deliberately stubbed to slot 0 (`MB_BootResolveState`,
-  `MB_BankBase`, `MB_GetRunningSlot`, `MB_GetActiveBank`, `MB_AssetValidate`).
-  The VM does not back up, restore or switch firmware slots; it presents the
-  loaded image as a normally flashed slot-0 firmware. This is what you want for
-  UI testing, but it is not a multiboot test bed.
+- Fusion multiboot is deliberately stubbed to slot 0. The VM does not back up,
+  restore or switch firmware slots; it presents the loaded image as a normally
+  flashed slot-0 firmware.
+- Stock Quansheng images are present but need a no-symbol hardware path (flash
+  DMA, radio bit-bang) that is not complete yet. The VM will currently tell you
+  that no symbol file was found instead of running them.
 - The simulated SysTick handler is called between CPU slices, not by a real
   NVIC. The resident scheduler (all the UI needs) works; cycle-exact timing
   does not.
