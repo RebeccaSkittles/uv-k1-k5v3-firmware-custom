@@ -607,6 +607,22 @@ cmake --preset FusionVM && cmake --build --preset FusionVM -j
 ./sim/vm/run.sh build/FusionVM/f4hwn.fusion.bin
 ```
 
+## UVTools2 Desktop
+
+[`uvtools2/`](uvtools2/README.md) contains the radio tooling: a Python/Tk
+desktop port of Armel's UVTools2 browser flasher. It does not need a browser or
+Web Serial; it talks to the radio directly over USB serial at 38,400 baud.
+
+```sh
+cd uvtools2/desktop
+./run.command
+```
+
+It can flash a firmware `.bin`, dump/restore the calibration area, upload or
+download the boot logo, and export the RF Log as CSV. The original web
+application is preserved under [`uvtools2/web/`](uvtools2/web/) with its
+Apache 2.0 license and attribution.
+
 ## Flashing the Firmware with UV Studio
 
 You can flash the UV-K5 V3 and UV-K1 directly from your web browser using the Web Serial-based [UV Studio](https://armel.github.io/uvstudio/).
