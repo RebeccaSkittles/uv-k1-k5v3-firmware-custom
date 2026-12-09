@@ -15,26 +15,29 @@ that would be flashed to the radio**.
 
 - Python 3.9+
 - The ARM GNU toolchain (for building the firmware)
-- A build of the firmware with **LTO disabled** — the VM replaces driver
-  functions by symbol address, and LTO can inline them away:
+- A firmware build with **LTO disabled** — the VM replaces driver functions by
+  symbol address, and LTO can inline them away.
+
+One-time setup on macOS:
 
 ```sh
-# Custom edition
-cmake --preset VM
-cmake --build --preset VM -j
-
-# Fusion edition
-cmake --preset FusionVM
-cmake --build --preset FusionVM -j
-```
-
-(`VM` / `FusionVM` inherit the normal editions and only turn LTO off.)
-
-- Python packages:
-
-```sh
+./sim/vm/install-toolchain.sh          # downloads ARM GNU 13.3 (~120 MB)
 python3 -m venv sim/vm/.venv
 sim/vm/.venv/bin/pip install -r sim/vm/requirements.txt
+```
+
+Build the VM firmware (this is the normal edition plus `ENABLE_LTO=OFF`):
+
+```sh
+./sim/vm/build.sh            # Custom  -> build/VM/f4hwn.custom.bin
+./sim/vm/build.sh fusion     # Fusion  -> build/FusionVM/f4hwn.fusion.bin
+```
+
+Or use the CMake presets directly, if `arm-none-eabi-gcc` is already in PATH:
+
+```sh
+cmake --preset VM        && cmake --build --preset VM -j
+cmake --preset FusionVM  && cmake --build --preset FusionVM -j
 ```
 
 ## Run
