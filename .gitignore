@@ -17,6 +17,10 @@ __pycache__/
 
 /xradio-eeprom.bin
 /sim/xradio-eeprom.bin
+/xradio-vm-eeprom.bin
+/sim/vm/xradio-vm-eeprom.bin
+/xradio-vm-shot.png
+/sim/vm/.venv/
 
 .DS_Store
 AGENTS.md

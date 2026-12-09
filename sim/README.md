@@ -110,6 +110,14 @@ one-byte enum layout; the SDL front end is compiled separately because SDL
 requires int-sized enums. `sim/include/driver/gpio.h` replaces the pin encoding,
 which cannot work on 64-bit host pointers.
 
+## Running the actual firmware binary
+
+There is also a separate, experimental VM in [`sim/vm/`](vm/README.md). It uses
+Unicorn to execute the real ARM firmware image (`firmware.bin`) and simulates
+the LCD, keys, external flash, BK4819 beeps and timing at the driver boundary.
+It is the closer-to-reality option; this native simulator is faster to iterate
+on and does not need an ARM build.
+
 ## What is deliberately missing
 
 - RF receive/transmit, squelch, RSSI and the actual BK4819 DSP

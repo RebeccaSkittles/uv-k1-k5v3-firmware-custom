@@ -594,6 +594,19 @@ firmware's menu beeps through the Mac's audio output, and persists the
 simulated EEPROM in `xradio-eeprom.bin`. See [`sim/README.md`](sim/README.md)
 for the key map, scripted screenshots and implementation notes.
 
+There is also a second, closer-to-reality tool: [`sim/vm/`](sim/vm/README.md)
+runs the **actual ARM `firmware.bin`** in a Unicorn CPU emulator, with the LCD,
+keyboard, external flash, BK4819 beeps and timing simulated at the driver
+boundary. Build it with the `VM` preset (`ENABLE_LTO=OFF`) and run the bin:
+
+```sh
+cmake --preset VM && cmake --build --preset VM -j
+./sim/vm/run.sh build/VM/f4hwn.custom.bin
+# or the Fusion edition
+cmake --preset FusionVM && cmake --build --preset FusionVM -j
+./sim/vm/run.sh build/FusionVM/f4hwn.fusion.bin
+```
+
 ## Flashing the Firmware with UV Studio
 
 You can flash the UV-K5 V3 and UV-K1 directly from your web browser using the Web Serial-based [UV Studio](https://armel.github.io/uvstudio/).

@@ -180,6 +180,22 @@
                 "EDITION_STRING": "Service",
                 "TARGET": "f4hwn.service"
             }
+        },
+        {
+            "name": "VM",
+            "inherits": "Custom",
+            "binaryDir": "${sourceDir}/build/VM",
+            "cacheVariables": {
+                "ENABLE_LTO": false
+            }
+        },
+        {
+            "name": "FusionVM",
+            "inherits": "Fusion",
+            "binaryDir": "${sourceDir}/build/FusionVM",
+            "cacheVariables": {
+                "ENABLE_LTO": false
+            }
         }
     ],
     "buildPresets": [
@@ -194,6 +210,14 @@
         {
             "name": "Service",
             "configurePreset": "Service"
+        },
+        {
+            "name": "VM",
+            "configurePreset": "VM"
+        },
+        {
+            "name": "FusionVM",
+            "configurePreset": "FusionVM"
         }
     ]
 }
