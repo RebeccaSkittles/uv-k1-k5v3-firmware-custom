@@ -54,6 +54,10 @@ has a different name:
 ./sim/vm/run.sh firmware.bin --elf firmware.elf
 ```
 
+Fusion category menu, running the real `f4hwn.fusion.bin`:
+
+![Fusion menu](docs/fusion-menu.png)
+
 Options:
 
 ```
